@@ -1,3 +1,4 @@
+use crate::state::Runtime;
 use anyhow::{Context, Result};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
@@ -53,6 +54,7 @@ impl Capture {
     pub async fn run(
         &mut self,
         sender: broadcast::Sender<Arc<Block>>,
+        runtime: &Runtime,
     ) -> Result<()> {
         let mut position = 0;
         let mut next_capture: Option<Instant> = None;
@@ -69,6 +71,7 @@ impl Capture {
                 })
                 .unwrap_or(now);
             next_capture = Some(captured_at + BLOCK_TIME);
+            runtime.mix_audio(&mut pcm);
             let _ = sender.send(Arc::new(Block {
                 sample_position: position,
                 captured_at,

@@ -1,7 +1,10 @@
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use wfas_server::cli::Cli;
 
 #[derive(Parser)]
@@ -34,10 +37,19 @@ fn main() -> Result<()> {
     }
     let mut command = Cli::command();
     command.build();
-    for page in std::iter::once(&command).chain(command.get_subcommands()) {
-        let title = page.get_display_name().unwrap_or(name);
-        let mut file = fs::File::create(out_dir.join(format!("{title}.1")))?;
-        clap_mangen::Man::new(page.clone()).render(&mut file)?;
+    render_manpages(&command, &out_dir)
+}
+
+fn render_manpages(command: &clap::Command, out_dir: &Path) -> Result<()> {
+    let title = command
+        .get_display_name()
+        .unwrap_or_else(|| command.get_name());
+    let mut file = fs::File::create(out_dir.join(format!("{title}.1")))?;
+    clap_mangen::Man::new(command.clone()).render(&mut file)?;
+    if command.get_name() != "help" {
+        for subcommand in command.get_subcommands() {
+            render_manpages(subcommand, out_dir)?;
+        }
     }
     Ok(())
 }

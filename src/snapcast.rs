@@ -1,12 +1,17 @@
 use crate::{
     audio::{BLOCK_BYTES, BLOCK_FRAMES, Blocks, CHANNELS, FRAME_BYTES, RATE},
     network::Network,
+    state::Runtime,
 };
 use anyhow::{Context, Result, ensure};
 use deku::prelude::*;
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use serde::Deserialize;
-use std::{net::SocketAddrV4, sync::Arc, time::Duration};
+use std::{
+    net::{SocketAddr, SocketAddrV4},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
@@ -115,7 +120,12 @@ impl Output {
         })
     }
 
-    pub async fn run(&self, audio: Blocks, epoch: Instant) -> Result<()> {
+    pub async fn run(
+        &self,
+        audio: Blocks,
+        epoch: Instant,
+        runtime: &Runtime,
+    ) -> Result<()> {
         let (chunks, _) = broadcast::channel(32);
         let mut clients = JoinSet::new();
         let conversion = make_chunks(audio, &chunks, epoch);
@@ -124,10 +134,11 @@ impl Output {
             tokio::select! {
                 result = &mut conversion => return result,
                 accepted = self.listener.accept() => {
-                    let (socket, _) = accepted.context("accept Snapcast connection")?;
+                    let (socket, address) = accepted.context("accept Snapcast connection")?;
                     if clients.len() < MAX_CLIENTS {
                         let audio = chunks.subscribe();
-                        clients.spawn(async move { run_client(socket, audio, epoch).await });
+                        let runtime = runtime.clone();
+                        clients.spawn(async move { run_client(socket, address, audio, epoch, runtime).await });
                     }
                 }
                 joined = clients.join_next(), if !clients.is_empty() => {
@@ -259,8 +270,10 @@ struct Hello {
 
 async fn run_client(
     socket: TcpStream,
+    address: SocketAddr,
     mut audio: broadcast::Receiver<Arc<Vec<u8>>>,
     epoch: Instant,
+    runtime: Runtime,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let (mut input, mut output) = socket.into_split();
@@ -291,6 +304,7 @@ async fn run_client(
     writer
         .send(CODEC_HEADER, 0, Timestamp::default(), &pcm_codec()?)
         .await?;
+    let _client = runtime.add_snapcast_client(address);
     audio = audio.resubscribe();
     let (sender, mut requests) = mpsc::channel(8);
     let receive = async {

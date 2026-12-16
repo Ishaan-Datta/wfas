@@ -19,17 +19,19 @@ in
 
     args = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "server" ];
+      default = [ "daemon" ];
       example = [
-        "server"
+        "daemon"
         "--wfas-mode"
-        "multicast"
+        "unicast"
       ];
       description = "Command-line arguments passed to wfas-server, including the subcommand.";
     };
   };
 
   config = lib.mkIf cfg.enable {
+    environment.systemPackages = [ cfg.package ];
+
     systemd.user.services.wfas-server = {
       description = "WiFi Audio Streaming server";
       wantedBy = [ "default.target" ];

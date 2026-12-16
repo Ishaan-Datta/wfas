@@ -668,6 +668,7 @@ dependencies = [
  "deku",
  "getrandom",
  "if-addrs",
+ "libc",
  "mdns-sd",
  "serde",
  "serde_json",

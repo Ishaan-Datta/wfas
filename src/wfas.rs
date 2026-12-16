@@ -1,4 +1,5 @@
 use crate::audio::{Block, Blocks, CHANNELS, RATE};
+use crate::state::Runtime;
 use anyhow::{Context, Result};
 use deku::prelude::*;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -14,7 +15,7 @@ use tokio::{
 use wfas_server::cli::WfasMode;
 
 const DISCOVERY_PORT: u16 = 9091;
-const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
+pub const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
 const VERSION: u8 = 2;
 const SEND_TIMEOUT: Duration = Duration::from_millis(20);
 const MAX_AUDIO_AGE: Duration = Duration::from_millis(100);
@@ -132,6 +133,7 @@ impl Output {
         self,
         mut audio: Blocks,
         mut stop: watch::Receiver<bool>,
+        runtime: Runtime,
     ) -> Result<()> {
         let multicast = self.mode == WfasMode::Multicast;
         let group = SocketAddrV4::new(GROUP, self.stream_port).into();
@@ -164,16 +166,21 @@ impl Output {
                         Some(Request::Probe) => self.send(b"UNICAST", peer).await,
                         Some(Request::Hello { compatible: false }) => self.send(format!("WFAS_INCOMPATIBLE;v={VERSION}").as_bytes(), peer).await,
                         Some(Request::Hello { compatible: true }) => {
-                            self.send(format!("HELLO_ACK;v={VERSION}").as_bytes(), peer).await;
-                            if client.is_none() {
+                            let new_client = client.is_none();
+                            if new_client {
                                 client = Some(peer);
+                                runtime.set_wfas_client(client);
                                 stream = Stream::default();
                                 ping.reset();
+                            }
+                            self.send(format!("HELLO_ACK;v={VERSION}").as_bytes(), peer).await;
+                            if new_client {
                                 self.announce("BYE").await;
                             }
                         }
                         Some(Request::Disconnect) if client.is_some_and(|active| active.ip() == peer.ip()) => {
                             if let Some(active) = client.take() {
+                                runtime.set_wfas_client(None);
                                 self.send(b"BYE", active).await;
                             }
                             discovery.reset_immediately();
@@ -291,5 +298,47 @@ mod tests {
             Some(Request::Hello { compatible: true })
         );
         assert_eq!(Request::parse(b"HELLO_FROM_CLIENT_OTHER;v=2"), None);
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_daemon_available_for_another_client() -> Result<()>
+    {
+        let output = Output::open(Ipv4Addr::LOCALHOST, WfasMode::Unicast, 0)?;
+        let address = output.stream_socket.local_addr()?;
+        let (_audio, blocks) = tokio::sync::broadcast::channel(1);
+        let (stop, stopped) = watch::channel(false);
+        let runtime = Runtime::default();
+        let status_outputs = [crate::state::Output {
+            protocol: wfas_server::cli::Protocol::WfasV2,
+            endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port()),
+            tracks_clients: true,
+        }];
+        let server = tokio::spawn(output.run(blocks, stopped, runtime.clone()));
+        let mut reply = [0; 128];
+        let first = net::UdpSocket::bind("127.0.0.1:0").await?;
+        let second = net::UdpSocket::bind("127.0.0.1:0").await?;
+        for client in [first, second] {
+            client.connect(address).await?;
+            client.send(b"HELLO_FROM_CLIENT;v=2").await?;
+            let size = timeout(Duration::from_secs(1), client.recv(&mut reply))
+                .await??;
+            assert_eq!(&reply[..size], b"HELLO_ACK;v=2");
+            let status = runtime.status(&status_outputs);
+            assert_eq!(
+                status.outputs[0].clients,
+                Some(vec![client.local_addr()?])
+            );
+            client.send(b"CLIENT_BYE").await?;
+            let size = timeout(Duration::from_secs(1), client.recv(&mut reply))
+                .await??;
+            assert_eq!(&reply[..size], b"BYE");
+            assert_eq!(
+                runtime.status(&status_outputs).outputs[0].clients,
+                Some(vec![])
+            );
+        }
+        stop.send(true)?;
+        timeout(Duration::from_secs(1), server).await???;
+        Ok(())
     }
 }

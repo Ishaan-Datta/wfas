@@ -1,36 +1,46 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::time::Duration;
+use std::{net::SocketAddrV4, path::PathBuf, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{broadcast, watch},
     task::JoinSet,
     time::{Instant, timeout},
 };
-use wfas_server::cli::{Cli, Command, Protocol, ServerArgs};
+use wfas_server::cli::{Cli, Command, Protocol, ServerArgs, WfasMode};
 
 mod audio;
+mod control;
 mod network;
 mod rtp;
 mod snapcast;
+mod state;
 mod wfas;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Server(args) => server(args).await,
+    let cli = Cli::parse();
+    let socket = control::socket_path(cli.socket)?;
+    match cli.command {
+        Command::Daemon(args) => daemon(args, socket).await,
+        Command::Control(command) => control::command(&socket, command).await,
     }
 }
 
-async fn server(args: ServerArgs) -> Result<()> {
+async fn daemon(args: ServerArgs, socket: PathBuf) -> Result<()> {
     args.validate()?;
     let network = network::Network::resolve(args.interface)?;
     let mut terminate =
         signal(SignalKind::terminate()).context("watch SIGTERM")?;
+    let mut interrupt =
+        signal(SignalKind::interrupt()).context("watch SIGINT")?;
+    let control = control::Server::bind(socket).await?;
+    let runtime = state::Runtime::default();
     let epoch = Instant::now();
     let (blocks, _) = broadcast::channel(32);
     let (stop, stopped) = watch::channel(false);
     let mut outputs = JoinSet::new();
+    let mut output_status = Vec::new();
     for protocol in args.protocol {
         let audio = blocks.subscribe();
         let mut stopped = stopped.clone();
@@ -41,7 +51,20 @@ async fn server(args: ServerArgs) -> Result<()> {
                     args.wfas_mode,
                     args.wfas_port,
                 )?;
-                outputs.spawn(output.run(audio, stopped));
+                let unicast = args.wfas_mode == WfasMode::Unicast;
+                output_status.push(state::Output {
+                    protocol,
+                    endpoint: SocketAddrV4::new(
+                        if unicast {
+                            network.bind_address
+                        } else {
+                            wfas::GROUP
+                        },
+                        args.wfas_port,
+                    ),
+                    tracks_clients: unicast,
+                });
+                outputs.spawn(output.run(audio, stopped, runtime.clone()));
             },
             Protocol::Rtp => {
                 let destination =
@@ -51,6 +74,11 @@ async fn server(args: ServerArgs) -> Result<()> {
                     destination,
                     args.rtp_sdp.as_deref(),
                 )?;
+                output_status.push(state::Output {
+                    protocol,
+                    endpoint: destination,
+                    tracks_clients: false,
+                });
                 outputs.spawn(async move {
                     tokio::select! {
                         result = output.run(audio) => result,
@@ -62,9 +90,18 @@ async fn server(args: ServerArgs) -> Result<()> {
                 let output =
                     snapcast::Output::open(&network, args.snapcast_port)
                         .await?;
+                output_status.push(state::Output {
+                    protocol,
+                    endpoint: SocketAddrV4::new(
+                        network.bind_address,
+                        args.snapcast_port,
+                    ),
+                    tracks_clients: true,
+                });
+                let runtime = runtime.clone();
                 outputs.spawn(async move {
                     let result = tokio::select! {
-                        result = output.run(audio, epoch) => result,
+                        result = output.run(audio, epoch, &runtime) => result,
                         _ = stopped.changed() => Ok(()),
                     };
                     output.shutdown().await;
@@ -76,14 +113,15 @@ async fn server(args: ServerArgs) -> Result<()> {
 
     let mut capture = audio::Capture::start(&args.source)?;
     let result = tokio::select! {
-        capture = capture.run(blocks.clone()) => capture,
-        output = outputs.join_next() => match output.context("no streaming outputs running")? {
-            Ok(Ok(())) => Err(anyhow::anyhow!("streaming output stopped")),
-            Ok(Err(error)) => Err(error),
-            Err(error) => Err(error).context("streaming output failed"),
-        },
-        signal = tokio::signal::ctrl_c() => signal.context("watch SIGINT"),
+        _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
+        requested = control.run(&runtime, output_status) => requested,
+        capture = capture.run(blocks.clone(), &runtime) => capture,
+        output = outputs.join_next() => match output {
+            Some(Ok(Err(error))) => Err(error),
+            Some(Err(error)) => Err(error).context("streaming output failed"),
+            _ => Err(anyhow::anyhow!("streaming output stopped")),
+        },
     };
     let _ = stop.send(true);
     let capture_result = capture.stop().await;

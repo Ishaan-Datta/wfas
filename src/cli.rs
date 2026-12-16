@@ -1,18 +1,47 @@
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use std::{net::SocketAddrV4, path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about = "Stream Linux desktop audio over the local network")]
 pub struct Cli {
+    /// Local daemon socket. Defaults to $XDG_RUNTIME_DIR/wfas-server.sock.
+    #[arg(long, global = true)]
+    pub socket: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Capture a playback monitor and serve audio in the foreground.
-    Server(ServerArgs),
+    /// Run the streaming daemon in the foreground.
+    #[command(visible_alias = "server")]
+    Daemon(ServerArgs),
+    /// Control a running streaming daemon.
+    #[command(subcommand)]
+    Control(ControlCommand),
+}
+
+#[derive(Subcommand)]
+pub enum ControlCommand {
+    /// Silence outgoing audio while keeping client sessions active.
+    Mute,
+    /// Restore outgoing audio at the configured volume.
+    Unmute,
+    /// Set outgoing audio volume as a percentage.
+    Volume {
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        percent: u8,
+    },
+    /// Show streaming status and connected clients.
+    Status {
+        /// Print status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully stop the running daemon.
+    Stop,
 }
 
 #[derive(Args)]
@@ -43,12 +72,24 @@ pub struct ServerArgs {
     pub snapcast_port: u16,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Protocol {
     #[value(name = "wfas-v2")]
+    #[serde(rename = "wfas-v2")]
     WfasV2,
     Rtp,
     Snapcast,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WfasV2 => "WFAS v2",
+            Self::Rtp => "RTP",
+            Self::Snapcast => "Snapcast",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
