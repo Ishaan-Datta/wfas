@@ -12,7 +12,7 @@ use tokio::{
     sync::{broadcast::error::RecvError, watch},
     time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
-use wfas_server::cli::WfasMode;
+use wfas_server::cli::{Protocol as OutputProtocol, WfasMode};
 
 const DISCOVERY_PORT: u16 = 9091;
 pub const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
@@ -136,6 +136,7 @@ impl Output {
         runtime: Runtime,
     ) -> Result<()> {
         let multicast = self.mode == WfasMode::Multicast;
+        let counters = runtime.counters(OutputProtocol::WfasV2);
         let group = SocketAddrV4::new(GROUP, self.stream_port).into();
         let mut client: Option<SocketAddr> = None;
         let mut stream = Stream::default();
@@ -162,9 +163,9 @@ impl Output {
                         continue;
                     }
                     match Request::parse(&packet[..size]) {
-                        Some(Request::Probe | Request::Hello { .. }) if client.is_some_and(|active| active != peer) => self.send(b"WFAS_BUSY", peer).await,
-                        Some(Request::Probe) => self.send(b"UNICAST", peer).await,
-                        Some(Request::Hello { compatible: false }) => self.send(format!("WFAS_INCOMPATIBLE;v={VERSION}").as_bytes(), peer).await,
+                        Some(Request::Probe | Request::Hello { .. }) if client.is_some_and(|active| active != peer) => { self.send(b"WFAS_BUSY", peer).await; },
+                        Some(Request::Probe) => { self.send(b"UNICAST", peer).await; },
+                        Some(Request::Hello { compatible: false }) => { self.send(format!("WFAS_INCOMPATIBLE;v={VERSION}").as_bytes(), peer).await; },
                         Some(Request::Hello { compatible: true }) => {
                             let new_client = client.is_none();
                             if new_client {
@@ -189,17 +190,28 @@ impl Output {
                     }
                 }
                 block = audio.recv() => {
-                    match block {
-                        Ok(block) if Instant::now().saturating_duration_since(block.captured_at) <= MAX_AUDIO_AGE => {
-                            if let Some(destination) = if multicast { Some(group) } else { client } {
-                                match stream.encode(&block) {
-                                    Ok(bytes) => self.send(&bytes, destination).await,
-                                    Err(error) => break Err(error).context("encode WFAS audio"),
-                                }
-                            }
-                        }
+                    let destination = if multicast { Some(group) } else { client };
+                    let block = match block {
+                        Ok(block) => block,
                         Err(RecvError::Closed) => break Ok(()),
-                        Ok(_) | Err(RecvError::Lagged(_)) => (),
+                        Err(RecvError::Lagged(count)) => {
+                            if destination.is_some() { counters.skip_blocks(count); }
+                            continue;
+                        },
+                    };
+                    let Some(destination) = destination else { continue; };
+                    if Instant::now().saturating_duration_since(block.captured_at) > MAX_AUDIO_AGE {
+                        counters.skip_blocks(1);
+                        continue;
+                    }
+                    let bytes = match stream.encode(&block) {
+                        Ok(bytes) => bytes,
+                        Err(error) => break Err(error).context("encode WFAS audio"),
+                    };
+                    if let Some(written) = self.send(&bytes, destination).await {
+                        counters.sent(written);
+                    } else {
+                        counters.send_failed();
                     }
                 }
             }
@@ -213,6 +225,7 @@ impl Output {
             }
         } else if let Some(peer) = client {
             self.send(b"BYE", peer).await;
+            runtime.set_wfas_client(None);
         }
         self.announce("BYE").await;
         result
@@ -225,9 +238,11 @@ impl Output {
         }
     }
 
-    async fn send(&self, bytes: &[u8], to: SocketAddr) {
-        let _ =
-            timeout(SEND_TIMEOUT, self.stream_socket.send_to(bytes, to)).await;
+    async fn send(&self, bytes: &[u8], to: SocketAddr) -> Option<usize> {
+        timeout(SEND_TIMEOUT, self.stream_socket.send_to(bytes, to))
+            .await
+            .ok()?
+            .ok()
     }
 
     async fn announce(&self, mode: &str) {

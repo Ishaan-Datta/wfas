@@ -1,5 +1,6 @@
 use crate::{
     audio::{BLOCK_BYTES, BLOCK_FRAMES, Blocks, CHANNELS, FRAME_BYTES, RATE},
+    diagnostics::Counters,
     network::Network,
     state::Runtime,
 };
@@ -19,6 +20,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout},
 };
+use wfas_server::cli::Protocol;
 
 const CODEC_HEADER: u16 = 1;
 const WIRE_CHUNK: u16 = 2;
@@ -128,7 +130,12 @@ impl Output {
     ) -> Result<()> {
         let (chunks, _) = broadcast::channel(32);
         let mut clients = JoinSet::new();
-        let conversion = make_chunks(audio, &chunks, epoch);
+        let conversion = make_chunks(
+            audio,
+            &chunks,
+            epoch,
+            runtime.counters(Protocol::Snapcast),
+        );
         tokio::pin!(conversion);
         loop {
             tokio::select! {
@@ -226,6 +233,7 @@ async fn make_chunks(
     audio: Blocks,
     sender: &broadcast::Sender<Arc<Vec<u8>>>,
     epoch: Instant,
+    counters: &Counters,
 ) -> Result<()> {
     let mut audio = audio;
     let mut payload = Vec::with_capacity(CHUNK_BYTES + 12);
@@ -233,7 +241,8 @@ async fn make_chunks(
     loop {
         let block = match audio.recv().await {
             Ok(block) => block,
-            Err(broadcast::error::RecvError::Lagged(_)) => {
+            Err(broadcast::error::RecvError::Lagged(count)) => {
+                counters.skip_blocks(count + queued_blocks(&payload));
                 payload.clear();
                 next_position = None;
                 continue;
@@ -241,6 +250,9 @@ async fn make_chunks(
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         };
         if next_position != Some(block.sample_position) {
+            if !payload.is_empty() {
+                counters.skip_blocks(queued_blocks(&payload));
+            }
             payload.clear();
         }
         if payload.is_empty() {
@@ -260,6 +272,10 @@ async fn make_chunks(
             let _ = sender.send(Arc::new(chunk));
         }
     }
+}
+
+fn queued_blocks(payload: &[u8]) -> u64 {
+    (payload.len().saturating_sub(12) / BLOCK_BYTES) as u64
 }
 
 #[derive(Deserialize)]
@@ -305,6 +321,7 @@ async fn run_client(
         .send(CODEC_HEADER, 0, Timestamp::default(), &pcm_codec()?)
         .await?;
     let _client = runtime.add_snapcast_client(address);
+    let counters = runtime.counters(Protocol::Snapcast);
     audio = audio.resubscribe();
     let (sender, mut requests) = mpsc::channel(8);
     let receive = async {
@@ -338,8 +355,14 @@ async fn run_client(
                     writer.send(TIME, header.id, received, &latency).await?;
                 }
                 chunk = audio.recv() => match chunk {
-                    Ok(chunk) => writer.send(WIRE_CHUNK, 0, Timestamp::default(), &chunk).await?,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(chunk) => {
+                        if let Err(error) = writer.send(WIRE_CHUNK, 0, Timestamp::default(), &chunk).await {
+                            counters.send_failed();
+                            return Err(error);
+                        }
+                        counters.sent(HEADER_SIZE + chunk.len());
+                    }
+                    Err(broadcast::error::RecvError::Lagged(count)) => counters.skip_chunks(count),
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 },
             }

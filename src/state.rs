@@ -1,3 +1,4 @@
+use crate::diagnostics::Counters;
 use serde::{Deserialize, Serialize};
 use std::{
     net::{SocketAddr, SocketAddrV4},
@@ -8,7 +9,16 @@ use tokio::time::Instant;
 use wfas_server::cli::Protocol;
 
 #[derive(Clone, Default)]
-pub struct Runtime(Arc<Mutex<State>>);
+pub struct Runtime(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    wfas: Counters,
+    rtp: Counters,
+    snapcast: Counters,
+    debug: bool,
+}
 
 struct State {
     muted: bool,
@@ -55,17 +65,32 @@ pub struct OutputStatus {
 }
 
 impl Runtime {
+    pub fn new(debug: bool) -> Self {
+        Self(Arc::new(Shared {
+            debug,
+            ..Shared::default()
+        }))
+    }
+
+    pub fn counters(&self, protocol: Protocol) -> &Counters {
+        match protocol {
+            Protocol::WfasV2 => &self.0.wfas,
+            Protocol::Rtp => &self.0.rtp,
+            Protocol::Snapcast => &self.0.snapcast,
+        }
+    }
+
     pub fn set_muted(&self, muted: bool) {
-        self.0.lock().unwrap().muted = muted;
+        self.0.state.lock().unwrap().muted = muted;
     }
 
     pub fn set_volume(&self, volume: u8) {
-        self.0.lock().unwrap().volume = volume;
+        self.0.state.lock().unwrap().volume = volume;
     }
 
     pub fn mix_audio(&self, pcm: &mut [u8]) {
         let gain = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.0.state.lock().unwrap();
             state.last_capture = Some(Instant::now());
             if state.muted { 0 } else { state.volume }
         };
@@ -83,11 +108,25 @@ impl Runtime {
     }
 
     pub fn set_wfas_client(&self, client: Option<SocketAddr>) {
-        self.0.lock().unwrap().wfas_client = client;
+        let previous = {
+            let mut state = self.0.state.lock().unwrap();
+            std::mem::replace(&mut state.wfas_client, client)
+        };
+        if self.0.debug && previous != client {
+            if let Some(peer) = previous {
+                eprintln!("debug WFAS v2 disconnected {peer}");
+            }
+            if let Some(peer) = client {
+                eprintln!("debug WFAS v2 connected {peer}");
+            }
+        }
     }
 
     pub fn add_snapcast_client(&self, address: SocketAddr) -> SnapcastClient {
-        self.0.lock().unwrap().snapcast_clients.push(address);
+        self.0.state.lock().unwrap().snapcast_clients.push(address);
+        if self.0.debug {
+            eprintln!("debug Snapcast connected {address}");
+        }
         SnapcastClient {
             runtime: self.clone(),
             address,
@@ -95,7 +134,7 @@ impl Runtime {
     }
 
     pub fn status(&self, outputs: &[Output]) -> Status {
-        let state = self.0.lock().unwrap();
+        let state = self.0.state.lock().unwrap();
         let capturing = state
             .last_capture
             .is_some_and(|time| time.elapsed() < Duration::from_secs(1));
@@ -136,13 +175,17 @@ pub struct SnapcastClient {
 
 impl Drop for SnapcastClient {
     fn drop(&mut self) {
-        let mut state = self.runtime.0.lock().unwrap();
+        let mut state = self.runtime.0.state.lock().unwrap();
         if let Some(index) = state
             .snapcast_clients
             .iter()
             .position(|peer| *peer == self.address)
         {
             state.snapcast_clients.swap_remove(index);
+        }
+        drop(state);
+        if self.runtime.0.debug {
+            eprintln!("debug Snapcast disconnected {}", self.address);
         }
     }
 }

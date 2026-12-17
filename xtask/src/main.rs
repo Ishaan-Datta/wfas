@@ -31,9 +31,31 @@ fn main() -> Result<()> {
         (Shell::Fish, "fish"),
         (Shell::Zsh, "zsh"),
     ] {
-        let mut file =
-            fs::File::create(out_dir.join(format!("{name}.{extension}")))?;
-        generate(shell, &mut Cli::command(), name, &mut file);
+        // The static completion generators look for subcommand aliases.
+        let mut command = Cli::command().mut_subcommands(|subcommand| {
+            match subcommand.get_long_flag().map(|flag| format!("--{flag}")) {
+                Some(alias) => subcommand.visible_alias(alias),
+                None => subcommand,
+            }
+        });
+        // The Bash generator splits hyphens in command names when building dispatch keys.
+        let generator_name = if shell == Shell::Bash {
+            "wfas_server"
+        } else {
+            name
+        };
+        let mut script = Vec::new();
+        generate(shell, &mut command, generator_name, &mut script);
+        let script = String::from_utf8(script)?;
+        let script = match shell {
+            Shell::Bash => script.replace(" wfas_server\n", " wfas-server\n"),
+            // Let Fish's subcommand helper keep flag aliases in its argument list.
+            Shell::Fish => {
+                script.replace("argparse -s ", "argparse --ignore-unknown -s ")
+            },
+            _ => script,
+        };
+        fs::write(out_dir.join(format!("{name}.{extension}")), script)?;
     }
     let mut command = Cli::command();
     command.build();

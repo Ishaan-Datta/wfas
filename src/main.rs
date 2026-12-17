@@ -11,19 +11,31 @@ use wfas_server::cli::{Cli, Command, Protocol, ServerArgs, WfasMode};
 
 mod audio;
 mod control;
+mod devices;
+mod diagnostics;
+mod monitor;
 mod network;
 mod rtp;
 mod snapcast;
 mod state;
+mod terminal;
 mod wfas;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let socket = control::socket_path(cli.socket)?;
     match cli.command {
-        Command::Daemon(args) => daemon(args, socket).await,
-        Command::Control(command) => control::command(&socket, command).await,
+        Command::Daemon(args) => {
+            daemon(args, control::socket_path(cli.socket)?).await
+        },
+        Command::Control(command) => {
+            control::command(&control::socket_path(cli.socket)?, command).await
+        },
+        Command::Monitor { source } => monitor::run(&source).await,
+        Command::Live => {
+            diagnostics::live(&control::socket_path(cli.socket)?).await
+        },
+        Command::Devices { json } => devices::run(json).await,
     }
 }
 
@@ -35,7 +47,7 @@ async fn daemon(args: ServerArgs, socket: PathBuf) -> Result<()> {
     let mut interrupt =
         signal(SignalKind::interrupt()).context("watch SIGINT")?;
     let control = control::Server::bind(socket).await?;
-    let runtime = state::Runtime::default();
+    let runtime = state::Runtime::new(args.debug);
     let epoch = Instant::now();
     let (blocks, _) = broadcast::channel(32);
     let (stop, stopped) = watch::channel(false);
@@ -79,9 +91,10 @@ async fn daemon(args: ServerArgs, socket: PathBuf) -> Result<()> {
                     endpoint: destination,
                     tracks_clients: false,
                 });
+                let runtime = runtime.clone();
                 outputs.spawn(async move {
                     tokio::select! {
-                        result = output.run(audio) => result,
+                        result = output.run(audio, runtime.counters(Protocol::Rtp)) => result,
                         _ = stopped.changed() => Ok(()),
                     }
                 });
@@ -115,7 +128,8 @@ async fn daemon(args: ServerArgs, socket: PathBuf) -> Result<()> {
     let result = tokio::select! {
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
-        requested = control.run(&runtime, output_status) => requested,
+        requested = control.run(&runtime, &output_status) => requested,
+        logged = diagnostics::log(&runtime, &output_status), if args.debug => logged,
         capture = capture.run(blocks.clone(), &runtime) => capture,
         output = outputs.join_next() => match output {
             Some(Ok(Err(error))) => Err(error),

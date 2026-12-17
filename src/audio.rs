@@ -51,6 +51,17 @@ impl Capture {
         Ok(Self { child, stdout })
     }
 
+    pub async fn read_block(
+        &mut self,
+        pcm: &mut [u8; BLOCK_BYTES],
+    ) -> Result<()> {
+        self.stdout
+            .read_exact(pcm)
+            .await
+            .context("audio capture stopped")?;
+        Ok(())
+    }
+
     pub async fn run(
         &mut self,
         sender: broadcast::Sender<Arc<Block>>,
@@ -60,10 +71,7 @@ impl Capture {
         let mut next_capture: Option<Instant> = None;
         loop {
             let mut pcm = [0; BLOCK_BYTES];
-            self.stdout
-                .read_exact(&mut pcm)
-                .await
-                .context("playback capture stopped")?;
+            self.read_block(&mut pcm).await?;
             let now = Instant::now() - BLOCK_TIME;
             let captured_at = next_capture
                 .filter(|expected| {

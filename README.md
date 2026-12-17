@@ -51,6 +51,23 @@ Mute sends silence while keeping the stream and its sessions active. Volume is a
 
 The daemon listens on `$XDG_RUNTIME_DIR/wfas-server.sock` for the same Linux user. Use `--socket` on both the daemon and control commands to select a different path in a directory owned and writable only by that user. `control stop` shuts down the daemon cleanly. Start a stopped systemd instance again with `systemctl --user start wfas-server`.
 
+## Audio devices and diagnostics
+
+```fish
+wfas-server devices
+wfas-server devices --json
+wfas-server --monitor
+wfas-server --monitor --source NAME
+wfas-server --live
+wfas-server daemon --debug
+```
+
+`devices` lists PulseAudio playback sinks and capture sources, including the exact names accepted by `--source`. It marks the default playback sink, input, and playback monitor separately.
+
+`--monitor` opens the selected source and shows its frequency spectrum in the terminal. `monitor` is the subcommand form. `--live` shows the running daemon’s streaming status, client activity, send rates, and local errors. Both displays close with Ctrl-C. Use `--socket` with `--live` when the daemon uses a custom socket path.
+
+Add `--debug` to the daemon’s startup arguments to log client connections and departures plus counter summaries every five seconds. For a systemd instance, add `"--debug"` to `services.wfas-server.args` and view the journal with `journalctl --user -u wfas-server -f`. Send counters count audio packets or per-client Snapcast chunks accepted by the local socket. Skip counters describe local capture blocks and Snapcast client chunks dropped from queues.
+
 ## Development
 
 ```fish

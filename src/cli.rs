@@ -18,10 +18,28 @@ pub enum Command {
     /// Run the streaming daemon in the foreground.
     #[command(visible_alias = "server")]
     Daemon(ServerArgs),
+    /// Display a frequency spectrum from a local audio source.
+    #[command(long_flag = "monitor")]
+    Monitor {
+        /// PulseAudio capture source.
+        #[arg(long, default_value = DEFAULT_SOURCE)]
+        source: String,
+    },
+    /// Watch the running daemon's streaming diagnostics.
+    #[command(long_flag = "live")]
+    Live,
+    /// List local playback sinks and capture sources.
+    Devices {
+        /// Print audio devices as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Control a running streaming daemon.
     #[command(subcommand)]
     Control(ControlCommand),
 }
+
+const DEFAULT_SOURCE: &str = "@DEFAULT_MONITOR@";
 
 #[derive(Subcommand)]
 pub enum ControlCommand {
@@ -50,7 +68,7 @@ pub struct ServerArgs {
     #[arg(long, value_enum, default_value = "wfas-v2")]
     pub protocol: Vec<Protocol>,
     /// PulseAudio monitor source. Defaults to the default sink's monitor.
-    #[arg(long, default_value = "@DEFAULT_MONITOR@")]
+    #[arg(long, default_value = DEFAULT_SOURCE)]
     pub source: String,
     /// IPv4 network interface name for streaming and discovery.
     #[arg(long)]
@@ -70,6 +88,9 @@ pub struct ServerArgs {
     /// Snapcast TCP streaming port.
     #[arg(long, default_value_t = 1704, value_parser = clap::value_parser!(u16).range(1..))]
     pub snapcast_port: u16,
+    /// Log client activity and streaming counters to stderr.
+    #[arg(long)]
+    pub debug: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]

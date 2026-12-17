@@ -1,4 +1,5 @@
 use crate::audio::{BLOCK_BYTES, BLOCK_FRAMES, Blocks, CHANNELS, RATE};
+use crate::diagnostics::Counters;
 use anyhow::{Context, Result};
 use deku::prelude::*;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -75,17 +76,25 @@ impl Output {
         Ok(output)
     }
 
-    pub async fn run(mut self, mut audio: Blocks) -> Result<()> {
+    pub async fn run(
+        mut self,
+        mut audio: Blocks,
+        counters: &Counters,
+    ) -> Result<()> {
         let mut next_position = None;
         let mut schedule: Option<(u64, Instant)> = None;
         loop {
             let block = match audio.recv().await {
                 Ok(block) => block,
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(count)) => {
+                    counters.skip_blocks(count);
+                    continue;
+                },
                 Err(RecvError::Closed) => return Ok(()),
             };
             let now = Instant::now();
             if now.saturating_duration_since(block.captured_at) > MAX_LAG {
+                counters.skip_blocks(1);
                 continue;
             }
             let position = block.sample_position;
@@ -132,15 +141,25 @@ impl Output {
             )
             .await
             {
-                Ok(Ok(_)) => self.sequence = self.sequence.wrapping_add(1),
+                Ok(Ok(bytes)) => {
+                    counters.sent(bytes);
+                    self.sequence = self.sequence.wrapping_add(1);
+                },
                 Ok(Err(error))
                     if error.kind()
                         == std::io::ErrorKind::ConnectionRefused =>
                 {
+                    counters.send_failed();
                     continue;
                 },
-                Ok(Err(error)) => return Err(error).context("send RTP packet"),
-                Err(_) => continue,
+                Ok(Err(error)) => {
+                    counters.send_failed();
+                    return Err(error).context("send RTP packet");
+                },
+                Err(_) => {
+                    counters.send_failed();
+                    continue;
+                },
             }
             next_position = Some(position + BLOCK_FRAMES as u64);
         }

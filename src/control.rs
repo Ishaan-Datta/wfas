@@ -1,8 +1,12 @@
-use crate::state::{Output, Runtime, Status};
+use crate::{
+    diagnostics::Snapshot,
+    state::{Output, Runtime, Status},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env,
+    fmt::Write,
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -29,6 +33,7 @@ enum Request {
     Unmute,
     Volume { percent: u8 },
     Status,
+    Diagnostics,
     Stop,
 }
 
@@ -37,6 +42,7 @@ enum Request {
 enum Response {
     Ok,
     Status { status: Status },
+    Diagnostics { snapshot: Snapshot },
     Error { message: String },
 }
 
@@ -136,9 +142,9 @@ impl Server {
     pub async fn run(
         &self,
         runtime: &Runtime,
-        outputs: Vec<Output>,
+        outputs: &[Output],
     ) -> Result<()> {
-        let outputs = Arc::new(outputs);
+        let outputs = Arc::<[Output]>::from(outputs);
         let mut requests = JoinSet::new();
         loop {
             tokio::select! {
@@ -196,6 +202,9 @@ async fn handle(
         Request::Status => Response::Status {
             status: runtime.status(outputs),
         },
+        Request::Diagnostics => Response::Diagnostics {
+            snapshot: Snapshot::read(runtime, outputs),
+        },
         Request::Stop => Response::Ok,
     };
     let _ =
@@ -215,6 +224,10 @@ async fn read_message<T: DeserializeOwned>(
         data.len() as u64 <= MAX_MESSAGE_BYTES,
         "control message exceeds maximum size"
     );
+    if data.is_empty() {
+        return Err(std::io::Error::from(ErrorKind::UnexpectedEof))
+            .context("empty control message");
+    }
     serde_json::from_slice(&data).context("decode control message")
 }
 
@@ -252,6 +265,31 @@ async fn exchange(path: &Path, request: &Request) -> Result<Option<Response>> {
     read_message(&mut stream).await.map(Some)
 }
 
+pub async fn diagnostics(path: &Path) -> Result<Option<Snapshot>> {
+    match timeout(CONTROL_TIMEOUT, exchange(path, &Request::Diagnostics)).await
+    {
+        Ok(Ok(Some(Response::Diagnostics { snapshot }))) => Ok(Some(snapshot)),
+        Ok(Ok(None)) | Err(_) => Ok(None),
+        Ok(Err(error))
+            if error.downcast_ref::<std::io::Error>().is_some_and(
+                |error| {
+                    matches!(
+                        error.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionReset
+                    )
+                },
+            ) =>
+        {
+            Ok(None)
+        },
+        Ok(Err(error)) => Err(error),
+        Ok(Ok(Some(Response::Error { message }))) => bail!("{message}"),
+        Ok(Ok(Some(_))) => bail!("unexpected diagnostics response"),
+    }
+}
+
 pub async fn command(path: &Path, command: ControlCommand) -> Result<()> {
     let (request, message) = match command {
         ControlCommand::Mute => (Request::Mute, "Muted".into()),
@@ -276,7 +314,7 @@ pub async fn command(path: &Path, command: ControlCommand) -> Result<()> {
         (_, None) => bail!("daemon is not running at {}", path.display()),
         (_, Some(Response::Error { message })) => bail!("{message}"),
         (ControlCommand::Status { .. }, _)
-        | (_, Some(Response::Status { .. })) => {
+        | (_, Some(Response::Status { .. } | Response::Diagnostics { .. })) => {
             bail!("unexpected daemon response")
         },
         (_, Some(Response::Ok)) => {
@@ -289,48 +327,53 @@ pub async fn command(path: &Path, command: ControlCommand) -> Result<()> {
 fn print_status(status: Status, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&status)?);
-        return Ok(());
+    } else {
+        print!("{}", status_text(&status));
     }
+    Ok(())
+}
+
+pub fn status_text(status: &Status) -> String {
     if !status.running {
-        println!("Daemon stopped");
-        return Ok(());
+        return "Daemon stopped\n".into();
     }
     let activity = if status.streaming {
         "streaming"
     } else {
         "idle"
     };
-    println!("Daemon running ({activity})");
+    let mut text = format!("Daemon running ({activity})\n");
     if let Some(volume) = status.volume {
         let mute = if status.muted == Some(true) {
             " (muted)"
         } else {
             ""
         };
-        println!("Volume: {volume}%{mute}");
+        let _ = writeln!(text, "Volume: {volume}%{mute}");
     }
-    for output in status.outputs {
+    for output in &status.outputs {
         let activity = if output.streaming {
             "streaming"
         } else {
             "idle"
         };
-        println!(
+        let _ = writeln!(
+            text,
             "{} {} ({activity})",
             output.protocol.label(),
             output.endpoint
         );
-        match output.clients {
+        match &output.clients {
             Some(clients) if clients.is_empty() => {
-                println!("  No connected clients")
+                text.push_str("  No connected clients\n");
             },
             Some(clients) => {
                 for peer in clients {
-                    println!("  Connected: {peer}");
+                    let _ = writeln!(text, "  Connected: {peer}");
                 }
             },
-            None => println!("  Receiver count unavailable"),
+            None => text.push_str("  Receiver count unavailable\n"),
         }
     }
-    Ok(())
+    text
 }
